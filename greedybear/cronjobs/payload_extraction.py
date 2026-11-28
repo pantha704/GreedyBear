@@ -40,6 +40,15 @@ class PayloadSource:
         return self.url.rstrip("/")
 
 
+# Outcomes of _download_and_store. Deferred is its own state: the payload is
+# persisted as metadata and counted, which is not the same as a failure.
+DOWNLOAD_OK = "downloaded"
+DOWNLOAD_DEFERRED = "deferred"
+DOWNLOAD_FAILED = "failed"
+# the body died mid-transfer: the file is gone, but its metadata row is persisted
+DOWNLOAD_PARTIAL = "partial"
+
+
 class PayloadExtractionJob(Cronjob):
     """
     Fetch new payloads from one or more tpot-payload-servers, deduplicate them
@@ -53,7 +62,9 @@ class PayloadExtractionJob(Cronjob):
        server's sensor and locator. A binary reported by several sensors is
        stored once but observed by each of them.
     3. Skips the download of any payload whose SHA256 already has a downloaded file.
-    4. Checks quarantine disk usage against MAX_QUARANTINE_SIZE_GB before downloading.
+    4. Checks quarantine disk usage against MAX_QUARANTINE_SIZE_GB before
+       downloading, then streams each payload and refuses any body that would
+       outgrow the remaining budget, so one oversized file cannot fill the disk.
     5. Downloads new payload files via ``/api/v1/payloads/download/{locator}``
        and saves them via QuarantineStorage.
     6. Records metadata-only rows for any payload left undownloaded once the
@@ -74,6 +85,9 @@ class PayloadExtractionJob(Cronjob):
     METADATA_TIMEOUT = 30
     # Timeout for individual file download requests (seconds).
     DOWNLOAD_TIMEOUT = 120
+    # Chunk size for streaming downloads: the body is never buffered whole, so a
+    # payload larger than the remaining budget is abandoned mid-stream.
+    DOWNLOAD_CHUNK_SIZE = 64 * 1024
 
     def __init__(self, payload_repo: PayloadRepository | None = None, run_repo: ExtractionRunRepository | None = None):
         super().__init__()
@@ -247,24 +261,52 @@ class PayloadExtractionJob(Cronjob):
         downloaded = 0
         skipped_count = 0
         deferred_count = 0
+        partial_count = 0
         for index, payload_meta in enumerate(new_payloads):
             # Check disk usage before each download.
-            if self._quarantine_usage_bytes() >= max_size_bytes:
+            usage = self._quarantine_usage_bytes()
+            if usage >= max_size_bytes:
                 self.log.error(f"Quarantine directory has reached the {settings.MAX_QUARANTINE_SIZE_GB} GB limit. Stopping downloads.")
                 # Record what we did not get to. Every payload shows up in exactly
                 # one /recent window, so dropping the rest of the batch here would
                 # lose these files permanently.
-                deferred_count = self._store_metadata_only(new_payloads[index:], source)
+                # accumulate, don't assign: payloads deferred earlier in this loop
+                # are already counted and the run total must include them
+                deferred_count += self._store_metadata_only(new_payloads[index:], source)
                 break
 
-            if self._download_and_store(client, source, payload_meta):
+            remaining = max_size_bytes - usage
+            announced_size = payload_meta.get("size")
+            if announced_size is not None and announced_size > remaining:
+                # Downloading this one would cross the limit by itself. Defer it
+                # and keep going: a smaller payload later in the batch may fit.
+                self.log.warning(
+                    f"Payload {payload_meta.get('sha256', '')[:11]}… is {announced_size} bytes, "
+                    f"over the {remaining} bytes left in the quarantine budget. Deferring."
+                )
+                deferred_count += self._store_metadata_only([payload_meta], source)
+                continue
+
+            outcome = self._download_and_store(client, source, payload_meta, remaining)
+            if outcome == DOWNLOAD_OK:
                 downloaded += 1
+            elif outcome == DOWNLOAD_DEFERRED:
+                # Deferred is not failed: the payload is persisted as metadata and
+                # still counts towards the run, exactly like the advertised-size path.
+                deferred_count += 1
+            elif outcome == DOWNLOAD_PARTIAL:
+                # Stored, so the run total must include it, but the transfer failed
+                # and an operator scanning run history has to be able to see that.
+                deferred_count += 1
+                skipped_count += 1
+                partial_count += 1
             else:
                 skipped_count += 1
 
         self.log.info(
-            f"Payload extraction from {source} complete: {downloaded} downloaded, {skipped_count} skipped/failed, "
-            f"{deferred_count} stored as metadata only, {len(payloads) - len(new_payloads)} already stored."
+            f"Payload extraction from {source} complete: {downloaded} downloaded, {skipped_count} skipped/failed "
+            f"({partial_count} of them stored after a failed read), {deferred_count} stored as metadata only, "
+            f"{len(payloads) - len(new_payloads)} already stored."
         )
         return downloaded + deferred_count
 
@@ -357,9 +399,10 @@ class PayloadExtractionJob(Cronjob):
         """
         Persist metadata-only rows for payloads that were not downloaded.
 
-        Called when the quarantine quota is exhausted mid-batch. The row leaves
-        ``payload_file`` empty to mark the payload as not yet downloaded, and its
-        observation keeps the locator, which is the only handle the file can be
+        Called when a payload is not downloaded, whether because the quarantine
+        quota is exhausted mid-batch or because the body failed mid-read. The row
+        leaves ``payload_file`` empty to mark the payload as not yet downloaded, and
+        its observation keeps the locator, which is the only handle the file can be
         fetched with later.
 
         Each row is linked to the Cowrie sessions and attacker IOCs that already
@@ -405,7 +448,28 @@ class PayloadExtractionJob(Cronjob):
             self.log.info(f"Stored metadata for {stored} payload(s) from {source} that were not downloaded.")
         return stored
 
-    def _download_and_store(self, client: HttpClient, source: PayloadSource, payload_meta: dict) -> bool:
+    def _read_capped(self, response, max_bytes: int) -> bytes | None:
+        """
+        Read a response body, refusing it as soon as it exceeds ``max_bytes``.
+
+        Only meaningful on a streamed response: the advertised size is a hint,
+        and a payload can arrive larger than the metadata claims or with no size
+        at all. Chunks accumulate into a single bytearray and the limit is tested
+        before extending, so the buffer never grows past ``max_bytes`` and no
+        chunk is retained twice.
+        """
+        if max_bytes <= 0:
+            return None
+        buffer = bytearray()
+        for chunk in response.iter_content(chunk_size=self.DOWNLOAD_CHUNK_SIZE):
+            if not chunk:
+                continue
+            if len(buffer) + len(chunk) > max_bytes:
+                return None
+            buffer.extend(chunk)
+        return bytes(buffer)
+
+    def _download_and_store(self, client: HttpClient, source: PayloadSource, payload_meta: dict, max_bytes: int) -> str:
         """
         Download a single payload file, create its database record (or upgrade
         an existing hash-only stub with the real file), record the payload
@@ -416,9 +480,13 @@ class PayloadExtractionJob(Cronjob):
             client: HttpClient instance.
             source: Payload server to download from.
             payload_meta: Dict with at least 'sha256' and 'locator' keys.
+            max_bytes: Bytes left in the quarantine budget. The body is refused
+                as soon as it grows past this, whether or not the advertised
+                size said it would fit.
 
         Returns:
-            bool: True if download and storage succeeded, False otherwise.
+            str: DOWNLOAD_OK, DOWNLOAD_DEFERRED (persisted as metadata only),
+            DOWNLOAD_PARTIAL (persisted after the read failed) or DOWNLOAD_FAILED.
         """
         # Lower-cased like in _deduplicate, so the stored row and the quarantine
         # filename always use the same case as every other writer.
@@ -427,18 +495,47 @@ class PayloadExtractionJob(Cronjob):
 
         if not locator:
             self.log.warning(f"Payload {sha256[:12]}… has no locator, skipping.")
-            return False
+            return DOWNLOAD_FAILED
 
         download_url = f"{source.url.rstrip('/')}/api/v1/payloads/download/{locator}"
         headers = self._build_auth_headers(source)
 
         try:
-            response = client.get(download_url, timeout=self.DOWNLOAD_TIMEOUT, headers=headers, verify=False)
+            # stream=True keeps the body out of memory: without it requests
+            # consumes the whole response inside send() and the cap below would
+            # only be inspecting a body that has already been buffered.
+            response = client.get(
+                download_url,
+                timeout=self.DOWNLOAD_TIMEOUT,
+                headers=headers,
+                verify=False,
+                stream=True,
+            )
         except requests.RequestException:
             self.log.exception(f"Failed to download payload {sha256[:12]}… from {source}")
-            return False
+            return DOWNLOAD_FAILED
 
-        file_content = response.content
+        try:
+            file_content = self._read_capped(response, max_bytes)
+        except requests.RequestException:
+            # A chunked read can fail where a buffered one could not. The bytes
+            # are gone but the locator is not: this payload shows up in exactly
+            # one /recent window, so persist what we know or it is lost for good.
+            self.log.exception(f"Failed to read payload {sha256[:12]}… from {source}")
+            self._store_metadata_only([payload_meta], source)
+            # partial: persisted so the locator survives and the run counts it,
+            # but it is a transport failure and must not read as a budget deferral
+            return DOWNLOAD_PARTIAL
+        finally:
+            response.close()
+
+        if file_content is None:
+            # Keep the row recoverable: the locator is the only handle that
+            # fetches the file later and this payload will not appear in another
+            # /recent window.
+            self.log.error(f"Payload {sha256[:12]}… does not fit in the remaining quarantine budget ({max_bytes} bytes). Deferring.")
+            self._store_metadata_only([payload_meta], source)
+            return DOWNLOAD_DEFERRED
 
         # Create the database record, or upgrade an existing hash-only stub with
         # the real file and fresh metadata.
@@ -466,4 +563,4 @@ class PayloadExtractionJob(Cronjob):
         linked = self.payload_repo.link_sessions_to_payload(payload_obj)
         if linked:
             self.log.info(f"Linked payload {sha256[:12]}… to {linked} cowrie session(s).")
-        return True
+        return DOWNLOAD_OK

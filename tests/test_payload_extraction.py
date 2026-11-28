@@ -111,7 +111,7 @@ class TestPayloadExtractionJob(CustomTestCase):
 
         # Download response
         mock_download_resp = Mock()
-        mock_download_resp.content = b"\x00" * 256
+        mock_download_resp.iter_content.return_value = [b"\x00"] * 256
 
         mock_client.get.side_effect = [mock_metadata_resp, mock_download_resp]
         mock_usage.return_value = 0  # Under the limit.
@@ -150,7 +150,7 @@ class TestPayloadExtractionJob(CustomTestCase):
         mock_metadata_resp = Mock()
         mock_metadata_resp.json.return_value = [{"sha256": "a" * 64, "locator": "cowrie/aaa"}]
         mock_download_resp = Mock()
-        mock_download_resp.content = b"\x00" * 256
+        mock_download_resp.iter_content.return_value = [b"\x00"] * 256
         mock_client.get.side_effect = [mock_metadata_resp, mock_download_resp]
         mock_usage.return_value = 0
 
@@ -186,7 +186,7 @@ class TestPayloadExtractionJob(CustomTestCase):
         mock_metadata_resp = Mock()
         mock_metadata_resp.json.return_value = [{"sha256": "a" * 64, "locator": "cowrie/aaa"}]
         mock_download_resp = Mock()
-        mock_download_resp.content = b"\x00" * 256
+        mock_download_resp.iter_content.return_value = [b"\x00"] * 256
         mock_client.get.side_effect = [mock_metadata_resp, mock_download_resp]
         mock_usage.return_value = 0
 
@@ -266,6 +266,190 @@ class TestPayloadExtractionJob(CustomTestCase):
     )
     @patch("greedybear.cronjobs.payload_extraction.PayloadExtractionJob._quarantine_usage_bytes")
     @patch("greedybear.cronjobs.payload_extraction.HttpClient")
+    def test_payload_larger_than_remaining_budget_is_not_downloaded(self, mock_http_class, mock_usage):
+        """A payload that cannot fit must be deferred before the request is made."""
+        mock_client = MagicMock()
+        mock_http_class.return_value.__enter__ = Mock(return_value=mock_client)
+        mock_http_class.return_value.__exit__ = Mock(return_value=False)
+
+        mock_metadata_resp = Mock()
+        # 0.001 GB is 1,073,741 bytes; this one alone would cross it.
+        mock_metadata_resp.json.return_value = [{"sha256": "c" * 64, "locator": "cowrie/ccc", "size": 2_000_000}]
+        mock_client.get.return_value = mock_metadata_resp
+        mock_usage.return_value = 0
+
+        self.job.run()
+
+        # Only the metadata listing went out; the file was never requested.
+        self.assertEqual(mock_client.get.call_count, 1)
+        obj = HoneypotPayload.objects.get(sha256="c" * 64)
+        self.assertFalse(obj.payload_file)
+        self.assertEqual(self._locator("c" * 64), "cowrie/ccc")
+
+    @override_settings(
+        TPOT_PAYLOAD_SERVER_URL="http://payload-server:8000",
+        TPOT_PAYLOAD_SERVER_API_KEY="",
+        MAX_QUARANTINE_SIZE_GB=0.001,
+    )
+    @patch("greedybear.cronjobs.payload_extraction.PayloadExtractionJob._quarantine_usage_bytes")
+    @patch("greedybear.cronjobs.payload_extraction.HttpClient")
+    def test_body_over_budget_is_abandoned_mid_stream(self, mock_http_class, mock_usage):
+        """The advertised size is a hint: a larger body must still be refused."""
+        mock_client = MagicMock()
+        mock_http_class.return_value.__enter__ = Mock(return_value=mock_client)
+        mock_http_class.return_value.__exit__ = Mock(return_value=False)
+
+        mock_metadata_resp = Mock()
+        mock_metadata_resp.json.return_value = [{"sha256": "a" * 64, "locator": "cowrie/aaa"}]  # no size at all
+
+        def chunks():
+            yield b"\x00" * 1_000_000
+            yield b"\x00" * 1_000_000
+            # reaching this line means the reader kept going after the cap was
+            # exceeded, which is the behaviour the limit exists to prevent
+            raise AssertionError("read past the quarantine budget")
+
+        mock_download_resp = Mock()
+        mock_download_resp.iter_content.return_value = chunks()
+
+        mock_client.get.side_effect = [mock_metadata_resp, mock_download_resp]
+        mock_usage.return_value = 0
+
+        self.job.run()
+
+        # without stream=True requests would have buffered the whole body before
+        # the cap could inspect it, so the memory claim depends on this kwarg
+        download_call = mock_client.get.call_args_list[1]
+        self.assertIs(download_call.kwargs.get("stream"), True)
+
+        obj = HoneypotPayload.objects.get(sha256="a" * 64)
+        self.assertFalse(obj.payload_file)
+
+    @override_settings(
+        TPOT_PAYLOAD_SERVER_URL="http://payload-server:8000",
+        TPOT_PAYLOAD_SERVER_API_KEY="",
+        MAX_QUARANTINE_SIZE_GB=0.001,
+    )
+    @patch("greedybear.cronjobs.payload_extraction.PayloadExtractionJob._quarantine_usage_bytes")
+    @patch("greedybear.cronjobs.payload_extraction.HttpClient")
+    def test_smaller_payload_still_downloads_after_a_deferred_one(self, mock_http_class, mock_usage):
+        """One oversized payload must not abandon the rest of the batch."""
+        mock_client = MagicMock()
+        mock_http_class.return_value.__enter__ = Mock(return_value=mock_client)
+        mock_http_class.return_value.__exit__ = Mock(return_value=False)
+
+        mock_metadata_resp = Mock()
+        mock_metadata_resp.json.return_value = [
+            {"sha256": "c" * 64, "locator": "cowrie/ccc", "size": 2_000_000},
+            {"sha256": "a" * 64, "locator": "cowrie/aaa", "size": 256},
+        ]
+        mock_download_resp = Mock()
+        mock_download_resp.iter_content.return_value = [b"\x00" * 256]
+        mock_client.get.side_effect = [mock_metadata_resp, mock_download_resp]
+        mock_usage.return_value = 0
+
+        self.job.run()
+
+        deferred = HoneypotPayload.objects.get(sha256="c" * 64)
+        self.assertFalse(deferred.payload_file)
+        stored = HoneypotPayload.objects.get(sha256="a" * 64)
+        self.assertTrue(stored.payload_file)
+
+    @override_settings(
+        TPOT_PAYLOAD_SERVER_URL="http://payload-server:8000",
+        TPOT_PAYLOAD_SERVER_API_KEY="",
+        MAX_QUARANTINE_SIZE_GB=0.001,
+    )
+    @patch("greedybear.cronjobs.payload_extraction.PayloadExtractionJob._quarantine_usage_bytes")
+    @patch("greedybear.cronjobs.payload_extraction.HttpClient")
+    def test_mid_read_deferral_counts_towards_the_stored_total(self, mock_http_class, mock_usage):
+        """A payload saved as metadata must be reported as stored, not as skipped."""
+        mock_client = MagicMock()
+        mock_http_class.return_value.__enter__ = Mock(return_value=mock_client)
+        mock_http_class.return_value.__exit__ = Mock(return_value=False)
+
+        mock_metadata_resp = Mock()
+        mock_metadata_resp.json.return_value = [{"sha256": "a" * 64, "locator": "cowrie/aaa"}]
+        mock_download_resp = Mock()
+        mock_download_resp.iter_content.return_value = [b"\x00" * 1_000_000, b"\x00" * 1_000_000]
+        mock_client.get.side_effect = [mock_metadata_resp, mock_download_resp]
+        mock_usage.return_value = 0
+
+        now = timezone.now()
+        stored = self.job._extract_window(mock_client, self.legacy_source, (now, now))
+
+        self.assertEqual(stored, 1)
+
+    @override_settings(
+        TPOT_PAYLOAD_SERVER_URL="http://payload-server:8000",
+        TPOT_PAYLOAD_SERVER_API_KEY="",
+        MAX_QUARANTINE_SIZE_GB=0.001,
+    )
+    @patch("greedybear.cronjobs.payload_extraction.PayloadExtractionJob._quarantine_usage_bytes")
+    @patch("greedybear.cronjobs.payload_extraction.HttpClient")
+    def test_deferrals_accumulate_when_the_quota_is_reached_later(self, mock_http_class, mock_usage):
+        """Reaching the quota later must not overwrite the deferrals already counted."""
+        mock_client = MagicMock()
+        mock_http_class.return_value.__enter__ = Mock(return_value=mock_client)
+        mock_http_class.return_value.__exit__ = Mock(return_value=False)
+
+        mock_metadata_resp = Mock()
+        mock_metadata_resp.json.return_value = [
+            {"sha256": "c" * 64, "locator": "cowrie/ccc", "size": 2_000_000},
+            {"sha256": "b" * 64, "locator": "cowrie/bbb", "size": 100},
+        ]
+        mock_client.get.return_value = mock_metadata_resp
+        # first payload sees room, the second sees a full disk
+        mock_usage.side_effect = [0, 2_000_000]
+
+        now = timezone.now()
+        stored = self.job._extract_window(mock_client, self.legacy_source, (now, now))
+
+        self.assertEqual(stored, 2)
+        self.assertFalse(HoneypotPayload.objects.get(sha256="c" * 64).payload_file)
+        self.assertEqual(self._locator("b" * 64), "cowrie/bbb")
+
+    @override_settings(
+        TPOT_PAYLOAD_SERVER_URL="http://payload-server:8000",
+        TPOT_PAYLOAD_SERVER_API_KEY="",
+        MAX_QUARANTINE_SIZE_GB=0.001,
+    )
+    @patch("greedybear.cronjobs.payload_extraction.PayloadExtractionJob._quarantine_usage_bytes")
+    @patch("greedybear.cronjobs.payload_extraction.HttpClient")
+    def test_network_failure_mid_read_keeps_the_payload_metadata(self, mock_http_class, mock_usage):
+        """A body that dies mid-read must not take the locator down with it."""
+        mock_client = MagicMock()
+        mock_http_class.return_value.__enter__ = Mock(return_value=mock_client)
+        mock_http_class.return_value.__exit__ = Mock(return_value=False)
+
+        mock_metadata_resp = Mock()
+        mock_metadata_resp.json.return_value = [{"sha256": "a" * 64, "locator": "cowrie/aaa"}]
+
+        def chunks():
+            yield b"\x00" * 10
+            raise requests.RequestException("connection reset by peer")
+
+        mock_download_resp = Mock()
+        mock_download_resp.iter_content.return_value = chunks()
+        mock_client.get.side_effect = [mock_metadata_resp, mock_download_resp]
+        mock_usage.return_value = 0
+
+        now = timezone.now()
+        stored = self.job._extract_window(mock_client, self.legacy_source, (now, now))
+
+        # persisted as metadata, so it counts even though nothing was downloaded
+        self.assertEqual(stored, 1)
+        obj = HoneypotPayload.objects.get(sha256="a" * 64)
+        self.assertFalse(obj.payload_file)
+        self.assertEqual(self._locator("a" * 64), "cowrie/aaa")
+
+    @override_settings(
+        TPOT_PAYLOAD_SERVER_URL="http://payload-server:8000",
+        TPOT_PAYLOAD_SERVER_API_KEY="",
+        MAX_QUARANTINE_SIZE_GB=0.001,
+    )
+    @patch("greedybear.cronjobs.payload_extraction.PayloadExtractionJob._quarantine_usage_bytes")
+    @patch("greedybear.cronjobs.payload_extraction.HttpClient")
     def test_stores_metadata_for_whole_remaining_batch(self, mock_http_class, mock_usage):
         """Every payload left undownloaded when the quota trips should be recorded."""
         mock_client = MagicMock()
@@ -313,7 +497,7 @@ class TestPayloadExtractionJob(CustomTestCase):
             {"sha256": "b" * 64, "locator": "cowrie/bbb"},
         ]
         mock_download_resp = Mock()
-        mock_download_resp.content = b"\x00" * 128
+        mock_download_resp.iter_content.return_value = [b"\x00"] * 128
         mock_client.get.side_effect = [mock_metadata_resp, mock_download_resp]
 
         # Under the limit for the first payload, over it for the second.
@@ -437,7 +621,7 @@ class TestPayloadExtractionJob(CustomTestCase):
             {"sha256": "f" * 64, "locator": "cowrie/fff", "md5": "1" * 32},  # new
         ]
         mock_download_resp = Mock()
-        mock_download_resp.content = b"\xde\xad"
+        mock_download_resp.iter_content.return_value = [b"\xde\xad"]
 
         mock_client.get.side_effect = [mock_metadata_resp, mock_download_resp]
         mock_usage.return_value = 0
@@ -651,7 +835,7 @@ class TestPayloadExtractionJob(CustomTestCase):
             {"sha256": "C" * 64, "locator": "cowrie/ccc"},
         ]
         mock_download_resp = Mock()
-        mock_download_resp.content = b"\xde\xad"
+        mock_download_resp.iter_content.return_value = [b"\xde\xad"]
         mock_client.get.side_effect = [mock_metadata_resp, mock_download_resp]
         mock_usage.return_value = 0
 
@@ -681,7 +865,7 @@ class TestPayloadExtractionJob(CustomTestCase):
             {"sha256": "D" * 64, "locator": "cowrie/DDD"},
         ]
         mock_download_resp = Mock()
-        mock_download_resp.content = b"\xbe\xef"
+        mock_download_resp.iter_content.return_value = [b"\xbe\xef"]
         mock_client.get.side_effect = [mock_metadata_resp, mock_download_resp]
         mock_usage.return_value = 0
 
@@ -720,7 +904,7 @@ class TestPayloadExtractionJob(CustomTestCase):
             {"sha256": "e" * 64, "locator": "cowrie/eee"},
         ]
         mock_download_resp = Mock()
-        mock_download_resp.content = b"\xca\xfe"
+        mock_download_resp.iter_content.return_value = [b"\xca\xfe"]
         mock_client.get.side_effect = [mock_metadata_resp, mock_download_resp]
         mock_usage.return_value = 0
 
@@ -752,7 +936,7 @@ class TestPayloadExtractionJob(CustomTestCase):
             {"sha256": "f" * 64, "locator": "cowrie/fff", "md5": "1" * 32, "mime_type": "application/x-elf"},
         ]
         mock_download_resp = Mock()
-        mock_download_resp.content = b"\xfe\xed\xfa\xce"
+        mock_download_resp.iter_content.return_value = [b"\xfe\xed\xfa\xce"]
         mock_client.get.side_effect = [mock_metadata_resp, mock_download_resp]
         mock_usage.return_value = 0
 
@@ -786,7 +970,7 @@ class TestPayloadExtractionJob(CustomTestCase):
             {"sha256": "h" * 64, "locator": "cowrie/hhh"},  # no md5 this time
         ]
         mock_download_resp = Mock()
-        mock_download_resp.content = b"\x01\x02\x03"
+        mock_download_resp.iter_content.return_value = [b"\x01\x02\x03"]
         mock_client.get.side_effect = [mock_metadata_resp, mock_download_resp]
         mock_usage.return_value = 0
 
@@ -830,6 +1014,8 @@ class FakePayloadServer:
         self.recent_error = None
         # Returned by /recent instead of the listing, to simulate a malformed response.
         self.recent_body = None
+        # Locators whose body dies mid-transfer, to simulate a connection reset.
+        self.fail_downloads = set()
         self.recent_params = []
         self.downloads = []
 
@@ -860,7 +1046,18 @@ class FakePayloadServer:
             return response
         locator = path.removeprefix("/api/v1/payloads/download/")
         self.downloads.append(locator)
-        response.content = self.files[locator]
+        if locator in self.fail_downloads:
+
+            def dying_body():
+                yield b"\x00" * 4
+                raise requests.RequestException("connection reset by peer")
+
+            response.iter_content.return_value = dying_body()
+            return response
+        content = self.files[locator]
+        response.content = content
+        # the job streams downloads, as requests does on a real response
+        response.iter_content.return_value = [content]
         return response
 
 
@@ -1310,6 +1507,25 @@ class TestMultiSourcePayloadExtraction(CustomTestCase):
         # The shared binary is stored from A, which comes first, so B only adds its own one.
         self.assertEqual(self._payload_runs(SERVER_A)[-1].ioc_count, 2)
         self.assertEqual(self._payload_runs(SERVER_B)[-1].ioc_count, 1)
+
+    def test_failed_read_is_counted_on_the_run_and_stays_visible_as_a_failure(self):
+        # A read that dies mid-body is not a budget decision: the payload is
+        # persisted, so the run must count it, and the failure must still show.
+        solo_url = "http://solo-payload-server:9000"
+        solo = FakePayloadServer("key-c", {"cowrie/downloads/solo": ONLY_A})
+        solo.fail_downloads.add("cowrie/downloads/solo")
+        self.servers[solo_url] = solo
+
+        with self.assertLogs(level="INFO") as logs:
+            self._run([{"url": solo_url, "api_key": "key-c", "sensor": SENSOR_A}])
+
+        run = self._payload_runs(solo_url)[-1]
+        self.assertEqual(run.ioc_count, 1)
+        self.assertEqual(run.status, ExtractionRunStatus.SUCCESS)
+        self.assertIn(
+            "1 skipped/failed (1 of them stored after a failed read)",
+            "\n".join(logs.output),
+        )
 
     def test_existing_sensor_is_reused(self):
         sensor = Sensor.objects.create(address=SENSOR_A, label="tpot-a")
