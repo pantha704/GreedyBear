@@ -235,10 +235,92 @@ class TestThreatFoxCron(CustomTestCase):
         ip = ThreatFoxCron._extract_ip("http://1.2.3.4/malware.exe", "url")
         self.assertEqual(ip, "1.2.3.4")
 
+    def test_extract_ip_from_url_host_with_port(self):
+        """Should extract the host IP when the URL includes a port."""
+        ip = ThreatFoxCron._extract_ip("http://1.2.3.4:8080/payload.bin", "url")
+        self.assertEqual(ip, "1.2.3.4")
+
+    def test_extract_ip_from_url_host_with_userinfo(self):
+        """Should extract the host IP when the URL includes userinfo."""
+        ip = ThreatFoxCron._extract_ip("http://user:pass@1.2.3.4/payload.bin", "url")
+        self.assertEqual(ip, "1.2.3.4")
+
+    def test_extract_ip_from_url_ignores_path_and_query_ips(self):
+        """IPs outside the URL host must not be extracted."""
+        urls = [
+            "http://malicious.example.com/1.2.3.4/payload.bin",
+            "http://malicious.example.com/?ip=1.2.3.4",
+            "http://malicious.example.com/redirect?to=http://1.2.3.4/payload.bin",
+            "http://1.2.3.4.example.com/payload.bin",
+            "http://1.2.3.4@malicious.example.com/payload.bin",
+        ]
+        for url in urls:
+            with self.subTest(url=url):
+                self.assertIsNone(ThreatFoxCron._extract_ip(url, "url"))
+
+    def test_extract_ip_from_url_invalid_ip_host_and_malformed_url(self):
+        """Non-IP hosts and malformed URLs should return None."""
+        self.assertIsNone(ThreatFoxCron._extract_ip("http://999.999.999.999/payload.bin", "url"))
+        self.assertIsNone(ThreatFoxCron._extract_ip("http://[::1/payload.bin", "url"))
+
+    def test_extract_ip_from_url_without_host_returns_none(self):
+        """A URL IOC without a host should return None even if an IP appears later."""
+        self.assertIsNone(ThreatFoxCron._extract_ip("mailto:user@1.2.3.4", "url"))
+
     def test_extract_ip_returns_none_for_domain(self):
         """Should return None for domain IOC types."""
         ip = ThreatFoxCron._extract_ip("evil.example.com", "domain")
         self.assertIsNone(ip)
+
+    @patch("greedybear.cronjobs.enrichment.threatfox_feed.HttpClient.post")
+    @patch("greedybear.cronjobs.enrichment.threatfox_feed.settings")
+    def test_url_ioc_with_ip_in_query_does_not_tag_ip(self, mock_settings, mock_post):
+        """A URL IOC must not tag an IP that appears only in its path or query."""
+        mock_settings.THREATFOX_API_KEY = "test_key"
+        mock_response = Mock()
+        mock_response.json.return_value = {
+            "query_status": "ok",
+            "data": [
+                {
+                    "ioc": f"http://malicious.example.com/redirect?target={self.ioc.name}",
+                    "ioc_type": "url",
+                    "malware_printable": "Mirai",
+                    "threat_type": "botnet_cc",
+                    "confidence_level": 85,
+                }
+            ],
+        }
+        mock_post.return_value = mock_response
+
+        self.cron.run()
+
+        self.assertEqual(Tag.objects.filter(source="threatfox", ioc=self.ioc).count(), 0)
+
+    @patch("greedybear.cronjobs.enrichment.threatfox_feed.HttpClient.post")
+    @patch("greedybear.cronjobs.enrichment.threatfox_feed.settings")
+    def test_url_ioc_with_ip_host_tags_ip(self, mock_settings, mock_post):
+        """A URL whose host is an IP literal should tag that IP."""
+        mock_settings.THREATFOX_API_KEY = "test_key"
+        mock_response = Mock()
+        mock_response.json.return_value = {
+            "query_status": "ok",
+            "data": [
+                {
+                    "ioc": f"http://{self.ioc.name}:8080/payload.bin",
+                    "ioc_type": "url",
+                    "malware_printable": "Mirai",
+                    "threat_type": "botnet_cc",
+                    "confidence_level": 85,
+                }
+            ],
+        }
+        mock_post.return_value = mock_response
+
+        self.cron.run()
+
+        tags = Tag.objects.filter(source="threatfox", ioc=self.ioc)
+        self.assertTrue(tags.exists())
+        self.assertEqual(tags.get(key="malware").value, "Mirai")
 
     @patch("greedybear.cronjobs.enrichment.threatfox_feed.HttpClient.post")
     @patch("greedybear.cronjobs.enrichment.threatfox_feed.settings")

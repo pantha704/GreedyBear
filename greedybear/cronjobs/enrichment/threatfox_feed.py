@@ -1,5 +1,5 @@
-import re
 from ipaddress import ip_address
+from urllib.parse import urlsplit
 
 from django.conf import settings
 
@@ -138,7 +138,12 @@ class ThreatFoxCron(HttpEnrichmentJob):
         if ioc_type in ("ip", "ipv4"):
             return ioc_value
         if ioc_type == "url":
-            ip_pattern = r"\b(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})\b"
-            match = re.search(ip_pattern, ioc_value)
-            return match.group(1) if match else None
+            try:
+                hostname = urlsplit(ioc_value).hostname
+            except ValueError:
+                return None
+            if hostname is None:
+                return None
+            is_valid, validated_ip = is_valid_ipv4(hostname)
+            return validated_ip if is_valid else None
         return None
